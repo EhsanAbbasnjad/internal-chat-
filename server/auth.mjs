@@ -30,11 +30,11 @@ export function readSessionKey(req) {
   return token && /^[a-f0-9]{64}$/.test(token) ? sessionKey(token) : null;
 }
 
-export function setSessionCookie(res, token) {
+export function setSessionCookie(res, token, secure) {
   const options = {
     httpOnly: true,
     sameSite: 'strict',
-    secure: process.env.CHAT_SECURE_COOKIES === 'true',
+    secure,
     path: '/',
   };
   if (token) res.cookie(cookieName, token, { ...options, maxAge: sessionDuration });

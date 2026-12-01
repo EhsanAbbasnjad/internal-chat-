@@ -11,6 +11,23 @@ Mobile-first web chat for an organization. Next.js serves the interface, a Node.
 
 For a production build, run `npm run build` followed by `npm start`.
 
+## Deploy on Vercel
+
+1. Import the GitHub repository as a **Next.js** project. Keep the framework's default build settings and project root.
+2. Connect a [MongoDB Atlas database](https://www.mongodb.com/docs/atlas/reference/partner-integrations/vercel/) to the project. The integration can set `MONGODB_URI` for you. If you have an existing database, use its connection string and ensure the database accepts connections from the deployment.
+3. Under **Settings → Environment Variables**, set the following for **Production**. To test a preview with independent accounts, configure the same keys for **Preview** with a separate database.
+
+   | Key | Value |
+   | --- | --- |
+   | `MONGODB_URI` | Atlas connection string. Leave the integration-provided value in place if present. |
+   | `CHAT_ADMIN_PASSWORD` | A new password between 8 and 128 characters. |
+   | `CHAT_ADMIN_USERNAME` | Optional. Defaults to `AdminEA`. |
+   | `MONGODB_DATABASE` | Optional. Defaults to `internal_chat`. |
+
+4. Deploy, or [redeploy](https://vercel.com/docs/environment-variables/managing-environment-variables) if you already created a deployment. On the first request with an empty database, the app creates the owner. Sign in with that username and password, then use **Profile → Manage users**.
+
+Vercel uses its own MongoDB connection, so accounts from a local database do not appear in a new Atlas database. After the owner is created, changing the environment password does not reset that account. The hosted app checks for updates about every four seconds while open and accepts attachments up to 3 MB.
+
 ## Open on a phone
 
 Set `CHAT_HOST=0.0.0.0` in `.env`, restart the server, and open `http://<server-lan-ip>:3000` on a phone connected to the same network. Allow the chat port on the private network if your firewall requires it. For an on-premises HTTPS address, set `CHAT_SECURE_COOKIES=true` and preserve the original `Host` header at your reverse proxy.

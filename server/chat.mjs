@@ -5,7 +5,6 @@ import { ObjectId } from 'mongodb';
 const idPattern = /^[a-f0-9]{24}$/;
 const reactions = ['👍', '❤️', '😂', '👀', '🎉', '🙌'];
 const pageSize = 40;
-const maxAttachmentBytes = 5 * 1024 * 1024;
 const metadataOnly = { 'attachment.data': 0 };
 
 const problem = (res, status, error) => res.status(status).json({ error });
@@ -44,7 +43,7 @@ function voiceType(bytes) {
   return null;
 }
 
-function readAttachment(input) {
+function readAttachment(input, maxAttachmentBytes) {
   if (!input || typeof input.name !== 'string' || typeof input.data !== 'string') return null;
   const name = input.name
     .split(/[\\/]/)
@@ -60,7 +59,11 @@ function readAttachment(input) {
   return { name, type, size: data.length, hash: createHash('sha256').update(data).digest('hex'), data };
 }
 
-export async function registerChat(api, db, { identify, chatOnly, publishMessage, publishPersonal }) {
+export async function registerChat(
+  api,
+  db,
+  { identify, chatOnly, publishMessage, publishPersonal, maxAttachmentBytes },
+) {
   const users = db.collection('users');
   const messages = db.collection('messages');
   const saved = db.collection('saved_messages');
@@ -258,12 +261,14 @@ export async function registerChat(api, db, { identify, chatOnly, publishMessage
     identify,
     chatOnly,
     getRoom,
-    express.json({ limit: '7mb' }),
+    express.json({ limit: Math.ceil(maxAttachmentBytes / 3) * 4 + 32 * 1024 }),
     async (req, res) => {
       const raw = req.body || {};
       const text = typeof raw.text === 'string' ? raw.text.trim() : '';
-      const attachment = raw.attachment === undefined ? undefined : readAttachment(raw.attachment);
-      if (attachment === null) return problem(res, 400, 'Choose a file up to 5 MB.');
+      const attachment =
+        raw.attachment === undefined ? undefined : readAttachment(raw.attachment, maxAttachmentBytes);
+      if (attachment === null)
+        return problem(res, 400, `Choose a file up to ${maxAttachmentBytes / 1024 ** 2} MB.`);
       if ((!text && !attachment) || text.length > 4000)
         return problem(res, 400, 'Enter a message up to 4,000 characters or attach a file.');
       if (typeof raw.requestId !== 'string' || !/^[a-f0-9]{32}$/.test(raw.requestId)) {

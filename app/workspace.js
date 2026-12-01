@@ -288,7 +288,7 @@ function People({ data, onOpen }) {
   );
 }
 
-function Capture({ chats, roomId, onOpen, onSignOut }) {
+function Capture({ chats, roomId, maxAttachmentBytes, onOpen, onSignOut }) {
   const [file, setFile] = useState(null);
   const [destination, setDestination] = useState(roomId || 'general');
   const [caption, setCaption] = useState('');
@@ -355,7 +355,9 @@ function Capture({ chats, roomId, onOpen, onSignOut }) {
   }
 
   function acceptPhoto(next) {
-    if (!next.size || next.size > uploadLimit) return setError('Choose a photo up to 5 MB.');
+    if (!next.size || next.size > maxAttachmentBytes) {
+      return setError(`Choose a photo up to ${maxAttachmentBytes / 1024 ** 2} MB.`);
+    }
     closeCamera();
     request.current = null;
     setFile(next);
@@ -631,10 +633,41 @@ export function Workspace({ user, onAccount, onSignOut, theme, onTheme }) {
   const [actionError, setActionError] = useState('');
   const events = useMemo(() => new EventTarget(), []);
   const canChat = user.canChat;
+  const liveUpdates = user.liveUpdates;
   const room = canChat && tab === 'chats' && inbox.chats.find((chat) => chat.id === roomId);
   const activeTab = canChat ? tab : 'profile';
 
   useEffect(() => {
+    if (liveUpdates === 'poll') {
+      let request;
+      async function refresh() {
+        if (document.hidden || request) return;
+        request = new AbortController();
+        const signal = request.signal;
+        try {
+          const { user: account } = await api('/session', { signal });
+          if (signal.aborted) return;
+          onAccount(account);
+          setConnection('online');
+          events.dispatchEvent(new Event('refresh'));
+        } catch (error) {
+          if (signal.aborted) return;
+          if (error.status === 401) onSignOut();
+          else setConnection('offline');
+        } finally {
+          request = undefined;
+        }
+      }
+      const interval = setInterval(refresh, 4000);
+      document.addEventListener('visibilitychange', refresh);
+      refresh();
+      return () => {
+        clearInterval(interval);
+        document.removeEventListener('visibilitychange', refresh);
+        request?.abort();
+      };
+    }
+
     const stream = new EventSource('/api/events');
     let active = true;
     stream.addEventListener('ready', () => {
@@ -665,7 +698,7 @@ export function Workspace({ user, onAccount, onSignOut, theme, onTheme }) {
       active = false;
       stream.close();
     };
-  }, [events, onAccount, onSignOut, user.id]);
+  }, [events, onAccount, onSignOut, liveUpdates, user.id]);
 
   useEffect(() => {
     if (!canChat) return;
@@ -807,7 +840,13 @@ export function Workspace({ user, onAccount, onSignOut, theme, onTheme }) {
           )}
           {activeTab === 'people' && <People data={inbox} onOpen={chooseRoom} />}
           {activeTab === 'capture' && (
-            <Capture chats={inbox.chats} roomId={roomId} onOpen={chooseRoom} onSignOut={onSignOut} />
+            <Capture
+              chats={inbox.chats}
+              roomId={roomId}
+              maxAttachmentBytes={user.maxAttachmentBytes || uploadLimit}
+              onOpen={chooseRoom}
+              onSignOut={onSignOut}
+            />
           )}
           {activeTab === 'saved' && (
             <Saved saved={saved} chats={inbox.chats} user={user} onOpen={chooseRoom} onBookmark={bookmark} />

@@ -383,6 +383,7 @@ export function Conversation({
   const readThrough = useRef(null);
   const scrollAction = useRef('bottom');
   const path = `/messages/${room.id}`;
+  const maxAttachmentBytes = user.maxAttachmentBytes || uploadLimit;
 
   const byId = new Map(messages.map((message) => [message.id, message]));
   const savedIds = new Set(saved.map((message) => message.id));
@@ -526,7 +527,9 @@ export function Conversation({
     const next = event.target.files?.[0];
     event.target.value = '';
     if (!next) return;
-    if (!next.size || next.size > uploadLimit) return setSendError('Choose a file up to 5 MB.');
+    if (!next.size || next.size > maxAttachmentBytes) {
+      return setSendError(`Choose a file up to ${maxAttachmentBytes / 1024 ** 2} MB.`);
+    }
     requestId.current = null;
     setFile(next);
     setVoice(false);
@@ -755,6 +758,7 @@ export function Conversation({
           />
           <VoiceRecorder
             disabled={sending || Boolean(file)}
+            maxAttachmentBytes={maxAttachmentBytes}
             onError={setSendError}
             onBusyChange={setVoiceBusy}
             onComplete={(recording) => {

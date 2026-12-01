@@ -1,4 +1,5 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import { isIP } from 'node:net';
 import express from 'express';
 import { ObjectId } from 'mongodb';
 import { registerChat } from './chat.mjs';
@@ -15,6 +16,8 @@ import {
 const usernamePattern = /^[a-zA-Z0-9._-]{3,32}$/;
 const objectIdPattern = /^[a-f0-9]{24}$/;
 const loginWindow = 5 * 60 * 1000;
+
+export class SetupError extends Error {}
 
 function profile(user) {
   return {
@@ -46,45 +49,58 @@ function readableName(input) {
   return name.length > 0 && name.length <= 60 ? name : null;
 }
 
-export async function createApi(db) {
+export async function createApi(db, { hosted = false } = {}) {
   const users = db.collection('users');
   const sessions = db.collection('sessions');
+  const attempts = db.collection('login_attempts');
+  const maxAttachmentBytes = (hosted ? 3 : 5) * 1024 * 1024;
+  const secureCookies = hosted || process.env.CHAT_SECURE_COOKIES === 'true';
+  const sessionProfile = (user) => ({
+    ...profile(user),
+    liveUpdates: hosted ? 'poll' : 'stream',
+    maxAttachmentBytes,
+  });
   await Promise.all([
     users.createIndex({ usernameKey: 1 }, { unique: true }),
+    users.createIndex({ isOwner: 1 }, { unique: true, partialFilterExpression: { isOwner: true } }),
     sessions.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
+    attempts.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
   ]);
 
   const rootUsername = (process.env.CHAT_ADMIN_USERNAME || 'AdminEA').trim();
   const rootKey = rootUsername.toLowerCase();
-  const configuredOwner = await users.findOne({ usernameKey: rootKey });
-  if (!configuredOwner?.isOwner) {
+  const owner = await users.findOne({ isOwner: true });
+  if (owner && owner.usernameKey !== rootKey) {
+    throw new SetupError('CHAT_ADMIN_USERNAME must match the existing owner.');
+  }
+  if (!owner) {
     const password = process.env.CHAT_ADMIN_PASSWORD;
-    if (configuredOwner) throw new Error('The configured owner username is already in use.');
-    if (await users.findOne({ isOwner: true }))
-      throw new Error('CHAT_ADMIN_USERNAME must match the existing owner.');
     if (!usernamePattern.test(rootUsername) || !validPassword(password)) {
-      throw new Error('Set CHAT_ADMIN_PASSWORD in .env to an 8–128 character password before first startup.');
+      throw new SetupError(
+        'Set a valid administrator username and an 8–128 character CHAT_ADMIN_PASSWORD before first startup.',
+      );
     }
-    await users.updateOne(
-      { usernameKey: rootKey },
-      {
-        $setOnInsert: {
-          username: rootUsername,
-          displayName: rootUsername,
-          role: 'admin',
-          active: true,
-          canChat: true,
-          isOwner: true,
-          authVersion: 0,
-          passwordHash: await hashPassword(password),
-        },
-      },
-      { upsert: true },
-    );
+    try {
+      await users.insertOne({
+        username: rootUsername,
+        usernameKey: rootKey,
+        displayName: rootUsername,
+        role: 'admin',
+        active: true,
+        canChat: true,
+        isOwner: true,
+        authVersion: 0,
+        passwordHash: await hashPassword(password),
+      });
+    } catch (error) {
+      if (error.code !== 11000) throw error;
+      if (!(await users.findOne({ usernameKey: rootKey, isOwner: true }))) {
+        throw new SetupError('The configured owner conflicts with an existing account.');
+      }
+    }
   }
 
   const dummyHash = await hashPassword(randomBytes(24).toString('hex'));
-  const attempts = new Map();
   const streams = new Set();
   const api = express.Router();
 
@@ -153,7 +169,7 @@ export async function createApi(db) {
   }
 
   function updateStreams(user, invalidateSessions) {
-    const account = profile(user);
+    const account = sessionProfile(user);
     for (const stream of streams) {
       if (stream.userId !== account.id) continue;
       if (invalidateSessions) {
@@ -171,18 +187,21 @@ export async function createApi(db) {
     for (const stream of streams) if (stream.key === key) closeStream(stream);
   }
 
-  api.get('/session', identify, (req, res) => res.json({ user: profile(req.account) }));
+  api.get('/session', identify, (req, res) => res.json({ user: sessionProfile(req.account) }));
 
   api.post('/session', async (req, res) => {
-    const now = Date.now();
-    const bucket = attempts.get(req.ip);
-    if (bucket?.until > now && bucket.count >= 20) {
+    const forwarded = hosted && process.env.VERCEL === '1' ? req.headers['x-vercel-forwarded-for'] : null;
+    const ip = typeof forwarded === 'string' && isIP(forwarded) ? forwarded : req.ip || 'unknown';
+    const window = Math.floor(Date.now() / loginWindow);
+    const key = createHash('sha256').update(`${window}:${ip}`).digest('hex');
+    const bucket = await attempts.findOneAndUpdate(
+      { _id: key },
+      { $inc: { count: 1 }, $setOnInsert: { expiresAt: new Date((window + 1) * loginWindow) } },
+      { upsert: true, returnDocument: 'after' },
+    );
+    if (bucket.count > 20) {
       return problem(res, 429, 'Too many sign-in attempts. Try again in a few minutes.');
     }
-    attempts.set(
-      req.ip,
-      bucket?.until > now ? { ...bucket, count: bucket.count + 1 } : { until: now + loginWindow, count: 1 },
-    );
 
     const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
     const { password } = req.body || {};
@@ -200,17 +219,18 @@ export async function createApi(db) {
       authVersion: user.authVersion,
       expiresAt: new Date(Date.now() + sessionDuration),
     });
-    setSessionCookie(res, token);
-    res.json({ user: profile(user) });
+    setSessionCookie(res, token, secureCookies);
+    res.json({ user: sessionProfile(user) });
   });
 
   api.delete('/session', async (req, res) => {
     await revokeSession(readSessionKey(req));
-    setSessionCookie(res, null);
+    setSessionCookie(res, null, secureCookies);
     res.sendStatus(204);
   });
 
   api.get('/events', identify, async (req, res) => {
+    if (hosted) return res.sendStatus(204);
     res.set({ 'Content-Type': 'text/event-stream; charset=utf-8', 'X-Accel-Buffering': 'no' });
     res.flushHeaders();
     const stream = {
@@ -230,25 +250,26 @@ export async function createApi(db) {
     ]);
     if (res.writableEnded || res.destroyed) return;
     if (!user || !session) return closeStream(stream);
-    stream.account ??= profile(user);
+    stream.account ??= sessionProfile(user);
     sendEvent(res, 'account', stream.account);
     sendEvent(res, 'ready', null);
   });
 
-  const heartbeat = setInterval(() => {
-    const now = Date.now();
-    for (const [ip, bucket] of attempts) if (bucket.until <= now) attempts.delete(ip);
-    for (const stream of streams) {
-      if (stream.expiresAt.getTime() <= now) {
-        closeStream(stream);
-      } else if (stream.res.writableLength > 65536) {
-        stream.res.end();
-      } else {
-        stream.res.write(': heartbeat\n\n');
+  if (!hosted) {
+    const heartbeat = setInterval(() => {
+      const now = Date.now();
+      for (const stream of streams) {
+        if (stream.expiresAt.getTime() <= now) {
+          closeStream(stream);
+        } else if (stream.res.writableLength > 65536) {
+          stream.res.end();
+        } else {
+          stream.res.write(': heartbeat\n\n');
+        }
       }
-    }
-  }, 15000);
-  heartbeat.unref();
+    }, 15000);
+    heartbeat.unref();
+  }
 
   api.get('/people', identify, chatOnly, async (req, res) => {
     const people = await users
@@ -259,7 +280,7 @@ export async function createApi(db) {
     res.json({ people });
   });
 
-  await registerChat(api, db, { identify, chatOnly, publishMessage, publishPersonal });
+  await registerChat(api, db, { identify, chatOnly, publishMessage, publishPersonal, maxAttachmentBytes });
 
   api.get('/admin/users', identify, adminOnly, async (_req, res) => {
     const accounts = await users
@@ -350,7 +371,7 @@ export async function createApi(db) {
     if (!updated) return problem(res, 409, 'This account changed. Refresh and try again.');
     updateStreams(updated, invalidateSessions);
     publishDirectory();
-    if (invalidateSessions && updated._id.equals(req.account._id)) setSessionCookie(res, null);
+    if (invalidateSessions && updated._id.equals(req.account._id)) setSessionCookie(res, null, secureCookies);
     res.json({ user: profile(updated) });
   });
 

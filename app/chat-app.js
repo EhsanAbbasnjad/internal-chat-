@@ -111,7 +111,7 @@ export default function ChatApp() {
       .then(({ user }) => onAccount(user))
       .catch((error) => {
         if (!request.signal.aborted && error.status !== 401)
-          setInitialError('Could not connect. Try signing in again.');
+          setInitialError(error.status === 503 ? error.message : 'Could not connect. Try signing in again.');
       });
     return () => request.abort();
   }, [onAccount]);

@@ -78,7 +78,7 @@ export function MessageMedia({ message, room, compact = false }) {
   );
 }
 
-export function VoiceRecorder({ disabled, onComplete, onError, onBusyChange }) {
+export function VoiceRecorder({ disabled, maxAttachmentBytes, onComplete, onError, onBusyChange }) {
   const [recording, setRecording] = useState(false);
   const [waiting, setWaiting] = useState(false);
   const [elapsed, setElapsed] = useState(0);
@@ -141,7 +141,9 @@ export function VoiceRecorder({ disabled, onComplete, onError, onBusyChange }) {
         const extension = { 'audio/webm': 'webm', 'audio/ogg': 'ogg', 'audio/mp4': 'm4a' }[type];
         if (!extension) return onError('This browser could not create a supported voice message.');
         const file = new File(chunks, `voice-message.${extension}`, { type });
-        if (file.size > uploadLimit) return onError('This recording is larger than 5 MB.');
+        if (file.size > maxAttachmentBytes) {
+          return onError(`This recording is larger than ${maxAttachmentBytes / 1024 ** 2} MB.`);
+        }
         onComplete(file);
       };
       recorder.start();
